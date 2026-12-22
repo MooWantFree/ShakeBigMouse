@@ -25,7 +25,7 @@ internal sealed class SystemCursorRenderer : ICursorRenderer
         remove => CursorHelper.CacheChanged -= value;
     }
     public void Apply(double scale) => CursorHelper.ApplyScaleForDpi(scale, _pointerDpi());
-    public void Restore() => CursorHelper.RestoreThemeCursors();
+    public void Restore() => CursorHelper.RestoreOwnedCursors();
 }
 
 /// <summary>Event-driven animation; no polling or busy-spin while idle or holding.</summary>
@@ -165,8 +165,7 @@ public sealed class CursorAnimator : IDisposable
             CancelPreview();
             // Dispose joins this worker before returning, so no later frame can
             // overwrite the restored cursor (including exit during a long hold).
-            // A completed animation still owns the normal-sized replacement.
-            // Restore the native theme once on exit, including exit while idle.
+            // Relinquish any remaining replacements, including idle DPI overrides.
             if (hasApplied) _renderer.Restore();
         }
     }

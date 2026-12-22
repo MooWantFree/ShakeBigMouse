@@ -61,6 +61,7 @@ public static partial class CursorHelper
     internal sealed record CursorSource(string? Path, IntPtr Handle, Size Size, VectorCursorArtwork? Artwork, bool Monochrome);
     private static readonly Dictionary<uint, CursorSource> _sources = new();
     private static uint _sourceDpi = 96;
+    private static string? _sourceSettings;
     public const int ScaleSteps = 64;
     private static double[] _frameScales = Array.Empty<double>();
     private static bool _isCached, _building, _disposed, _sourcesDirty = true;
@@ -119,9 +120,12 @@ public static partial class CursorHelper
                     version = _requestVersion;
                     if (_sourcesDirty)
                     {
-                        // Never magnify an already magnified shared system cursor.
-                        RestoreThemeCursors();
-                        CaptureSources();
+                        // Bind the snapshot to the settings that preceded the reload.
+                        // A change during capture must still invalidate these handles.
+                        var settings = ReadThemeSignature(includeFiles: false);
+                        RestoreThemeCursors(settings != null);
+                        CaptureSources(settings != null);
+                        _sourceSettings = settings;
                         _sourcesDirty = false;
                         captured = true;
                     }
@@ -196,7 +200,7 @@ public static partial class CursorHelper
     private static bool IsRestArrow(CursorSource source, double scale) =>
         source.Artwork?.IsArrow == true && scale <= VectorCursorArtwork.ArrowRest;
 
-    private static void CaptureSources()
+    private static void CaptureSources(bool hasTheme)
     {
         ClearFrameCache();
         _sharedRoles.Clear();
@@ -209,8 +213,8 @@ public static partial class CursorHelper
         }
         _sources.Clear();
         _sourceDpi = MonitorDpi.SystemDpi;
-        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors");
-        using var accessibility = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Accessibility");
+        using var key = hasTheme ? Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors") : null;
+        using var accessibility = hasTheme ? Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Accessibility") : null;
         bool standardWhite = Convert.ToInt32(accessibility?.GetValue("CursorType", 0)) == 0;
         foreach (uint id in SYSTEM_CURSORS)
         {
@@ -263,22 +267,34 @@ public static partial class CursorHelper
 
     // System broadcasts may also follow our own restore calls. Compare relevant
     // persisted settings/assets so those broadcasts cannot start a rebuild loop.
-    public static string GetThemeSignature()
+    public static string GetThemeSignature() => ReadThemeSignature(includeFiles: true) ?? "";
+
+    private static string? ReadThemeSignature(bool includeFiles)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors");
-        using var accessibility = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Accessibility");
-        var signature = new System.Text.StringBuilder();
-        foreach (string name in key?.GetValueNames() ?? Array.Empty<string>())
+        try
         {
-            object? value = key?.GetValue(name);
-            signature.Append(name).Append('=').Append(value).Append(';');
-            if (value is string path && System.IO.File.Exists(Environment.ExpandEnvironmentVariables(path)))
-                signature.Append(System.IO.File.GetLastWriteTimeUtc(Environment.ExpandEnvironmentVariables(path)).Ticks);
+            using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors");
+            if (key == null) return null;
+            using var accessibility = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Accessibility");
+            var signature = new System.Text.StringBuilder();
+            foreach (string name in key.GetValueNames().Order(StringComparer.OrdinalIgnoreCase))
+            {
+                object? value = key.GetValue(name);
+                signature.Append(name).Append('=').Append(value).Append(';');
+                if (includeFiles && value is string path && System.IO.File.Exists(Environment.ExpandEnvironmentVariables(path)))
+                    signature.Append(System.IO.File.GetLastWriteTimeUtc(Environment.ExpandEnvironmentVariables(path)).Ticks);
+            }
+            foreach (string name in new[] { "CursorSize", "CursorType", "CursorColor" })
+                signature.Append(name).Append('=').Append(accessibility?.GetValue(name)).Append(';');
+            signature.Append(GetSystemMetricsForDpi(SM_CXCURSOR, 96)).Append(';').Append(MonitorDpi.SystemDpi);
+            return signature.ToString();
         }
-        foreach (string name in new[] { "CursorSize", "CursorType", "CursorColor" })
-            signature.Append(name).Append('=').Append(accessibility?.GetValue(name)).Append(';');
-        signature.Append(GetSystemMetricsForDpi(SM_CXCURSOR, 96));
-        return signature.ToString();
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // A key can disappear while being enumerated. Keep the animator
+            // alive and retry at the next transition.
+            return null;
+        }
     }
 
     public static void Shutdown()
@@ -310,7 +326,7 @@ public static partial class CursorHelper
             return fallback == IntPtr.Zero ? IntPtr.Zero : MagnifyCursorFallback(fallback, targetWidth, targetHeight);
         // An ANI contains many bitmap frames. Retaining a full ANI at every
         // scale exhausts the process GDI quota while two DPI caches coexist.
-        // Enlarged frames use a snapshot; scale 1 keeps the native source copy.
+        // Enlarged frames use a snapshot; scale 1 loads the animation afresh.
         try
         {
             if (!GetIconInfo(cursor, out var info)) return IntPtr.Zero;
@@ -339,14 +355,12 @@ public static partial class CursorHelper
 
     private static IntPtr CreateBaseFrame(CursorSource source, Size size)
     {
-        if (size == source.Size) return CopyIcon(source.Handle);
-        // Keep the theme's animation at normal size on other DPI screens too.
-        // Only one native ANI per role/DPI is retained, never one per scale step.
         if (IsAnimated(source))
         {
             IntPtr animated = LoadImage(IntPtr.Zero, source.Path!, IMAGE_CURSOR, size.Width, size.Height, LR_LOADFROMFILE);
             if (animated != IntPtr.Zero) return animated;
         }
+        if (size == source.Size) return CopyIcon(source.Handle);
         return source.Monochrome ? CopyImage(source.Handle, IMAGE_CURSOR, size.Width, size.Height, 0)
             : MagnifyCursorFallback(source.Handle, size.Width, size.Height);
     }
@@ -512,10 +526,28 @@ public static partial class CursorHelper
 
     public static void RestoreThemeCursors()
     {
+        lock (_sync) RestoreThemeCursors(ReadThemeSignature(includeFiles: false) != null);
+    }
+
+    private static void RestoreThemeCursors(bool hasTheme)
+    {
+        // Reloading with a deleted Cursors key can replace a perfectly good
+        // desktop arrow with the legacy monochrome fallback. Only undo our
+        // own replacements until Windows has a saved scheme again.
+        if (!hasTheme || !SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0))
+        {
+            RestoreOwnedCursors();
+            return;
+        }
+        _installed.Clear();
+    }
+
+    internal static void RestoreOwnedCursors()
+    {
         lock (_sync)
         {
-            SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0);
-            _installed.Clear();
+            foreach (uint id in _sources.Keys)
+                if (_installed.ContainsKey(id)) Install(new FrameKey(id, _sourceDpi, 1));
         }
     }
 }

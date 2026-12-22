@@ -31,6 +31,12 @@ internal static partial class Program
         if (args.Contains("--desktop-shrink-trace")) { TraceDesktopShrink(); return; }
         if (args.Contains("--shrink-frames")) { ProbeShrinkFrames(); return; }
         if (args.Contains("--desktop-cross-shake")) { ProbeRunningAppAcrossScreens(); return; }
+        if (args.Contains("--theme-refresh"))
+        {
+            Check("extra-large, inverted and mirrored cursors retain their size, mask and hotspot", VerifyCursorVariants);
+            Check("a repaired cursor scheme replaces stale frames without a settings notification", VerifyThemeRefresh);
+            return;
+        }
         Check("portable settings default, selection, migration and rollback", VerifyPortableSettings);
         if (args.Contains("--settings-storage")) return;
         Check("fullscreen detection allows the shell desktop and recognizes a borderless fullscreen app", VerifyDesktopFullscreenDetection);

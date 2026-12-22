@@ -33,6 +33,7 @@ public partial class App : System.Windows.Application
     private bool _cachedShouldDisable;
     private const long FsCheckIntervalMs = 300;
     private System.Windows.Threading.DispatcherTimer? _appearanceTimer;
+    private bool _sessionChanged;
     private uint _cursorDpi = 96;
     private string _themeSignature = "";
     private volatile bool _exiting;
@@ -83,12 +84,14 @@ public partial class App : System.Windows.Application
             MonitorDpi.Invalidate();
             Volatile.Write(ref _cursorDpi, MonitorDpi.AtPointer());
             string signature = CursorHelper.GetThemeSignature();
-            bool changed = signature != _themeSignature;
+            bool changed = _sessionChanged || signature != _themeSignature;
+            _sessionChanged = false;
             _themeSignature = signature;
             _ = RefreshCursorCacheAsync(changed);
         };
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
 
         _trayIcon = LoadTrayIcon();
         _notifyIcon = new WinForms.NotifyIcon
@@ -357,6 +360,7 @@ public partial class App : System.Windows.Application
         _showRequests?.Unregister(null);
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         _appearanceTimer?.Stop();
         _foregroundTimer?.Stop();
         _recentApp.Dispose();
@@ -404,12 +408,20 @@ public partial class App : System.Windows.Application
 
     private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e) => QueueAppearanceRefresh();
     private void OnDisplaySettingsChanged(object? sender, EventArgs e) => QueueAppearanceRefresh();
-    private void QueueAppearanceRefresh()
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        // Reconnecting can replace native handles even for the same scheme/DPI.
+        if (e.Reason is SessionSwitchReason.RemoteConnect or SessionSwitchReason.ConsoleConnect)
+            QueueAppearanceRefresh(sessionChanged: true);
+    }
+
+    private void QueueAppearanceRefresh(bool sessionChanged = false)
     {
         if (_exiting || Dispatcher.HasShutdownStarted) return;
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_exiting || _appearanceTimer == null) return;
+            _sessionChanged |= sessionChanged;
             _appearanceTimer.Stop();
             _appearanceTimer.Start();
         }));

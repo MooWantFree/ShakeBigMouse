@@ -14,7 +14,7 @@ internal static partial class Program
     [DllImport("gdi32.dll")] private static extern nint CreateDIBSection(nint dc, ref DibInfo info, uint usage, out nint bits, nint section, uint offset);
     [DllImport("gdi32.dll")] private static extern bool GdiFlush();
 
-    private static Bitmap PaintCursor(nint cursor, int size, Color background)
+    private static Bitmap PaintCursor(nint cursor, int size, Color background, uint step = 0)
     {
         // Draw on an actual initialized destination: a bitmap Graphics.GetHdc()
         // can hand out a temporary write-only surface, so alpha blending there
@@ -26,7 +26,7 @@ internal static partial class Program
         try
         {
             using (var g = Graphics.FromHdc(dc)) g.Clear(background);
-            if (!DrawIconEx(dc, 0, 0, cursor, size, size, 0, 0, 3)) throw new Exception("DrawIconEx failed.");
+            if (!DrawIconEx(dc, 0, 0, cursor, size, size, step, 0, 3)) throw new Exception("DrawIconEx failed.");
             GdiFlush();
             return Image.FromHbitmap(image);
         }
