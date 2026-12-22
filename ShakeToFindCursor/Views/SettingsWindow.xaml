@@ -3,7 +3,7 @@
         xmlns:l="clr-namespace:ShakeToFindCursor.Localization"
         Language="{Binding Language, Source={x:Static l:UiText.Current}}"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="{l:Loc AppName}"
+        Title="{Binding SettingsTitle, Source={x:Static l:UiText.Current}}"
         Height="700" Width="680"
         MinHeight="480" MinWidth="620"
         WindowStartupLocation="CenterScreen"
@@ -464,7 +464,7 @@
             <Border Grid.Row="0" Background="#EFF3F7" CornerRadius="8,8,0,0"
                     MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
                 <Grid>
-                    <TextBlock Text="{l:Loc AppName}"
+                    <TextBlock x:Name="TitleText" Text="{Binding SettingsTitle, Source={x:Static l:UiText.Current}}"
                                FontSize="12"
                                Foreground="#52657A"
                                VerticalAlignment="Center"

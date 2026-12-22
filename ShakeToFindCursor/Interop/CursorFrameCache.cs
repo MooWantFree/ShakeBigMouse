@@ -1,5 +1,6 @@
-using System.Buffers;
 using System.Drawing;
+using System.IO.Hashing;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace ShakeToFindCursor;
@@ -12,7 +13,10 @@ public static partial class CursorHelper
     internal const long FrameBudget = 16 * 1024 * 1024;
     internal const int FrameLimit = 128;
     private readonly record struct FrameKey(uint Role, uint Dpi, double Scale);
-    private sealed record Entry(FrameKey Key, IntPtr Handle, long Bytes);
+    private sealed record Entry(FrameKey Key, IntPtr Handle, long Bytes)
+    {
+        public CursorSignature? Signature;
+    }
     private static readonly LinkedList<Entry> _recent = new();
     private static readonly Dictionary<FrameKey, LinkedListNode<Entry>> _frames = new();
     private static readonly Dictionary<uint, FrameKey> _installed = new();
@@ -64,7 +68,8 @@ public static partial class CursorHelper
 
         long width = Math.Max(1, (long)Math.Round(size.Width * key.Scale));
         long height = Math.Max(1, (long)Math.Round(size.Height * key.Scale));
-        long bytes = width * height * 5;
+        int signatureBytes = Unsafe.SizeOf<CursorSignature?>();
+        long bytes = width * height * 5 + signatureBytes;
         var handle = CreateFrame(source, key.Scale, size);
         if (handle == IntPtr.Zero || bytes > FrameBudget)
         {
@@ -77,7 +82,7 @@ public static partial class CursorHelper
             // handoff) ahead of large or infrequently visible roles.
             var oldest = _recent.Last;
             while (oldest != null && oldest.Value.Key.Role == Arrow && oldest.Value.Key.Scale <= 2
-                && oldest.Value.Bytes <= 128 * 128 * 5)
+                && oldest.Value.Bytes <= 128 * 128 * 5 + signatureBytes)
                 oldest = oldest.Previous;
             oldest ??= _recent.Last!;
             _recent.Remove(oldest);
@@ -125,52 +130,44 @@ public static partial class CursorHelper
     [DllImport("gdi32.dll")]
     private static extern int GetBitmapBits(IntPtr bitmap, int count, [Out] byte[] bits);
 
+    // Only the immutable reference is cached. The shared cursor may change in
+    // place without a notification, even when its size and hotspot stay the same.
+    private readonly record struct Plane(int Width, int Height, int Stride, UInt128 Pixels);
+    private readonly record struct CursorSignature(int X, int Y, Plane Mask, Plane Color);
+    private static readonly byte[] PlaneBuffer = new byte[256 * 1024]; // serialized by _sync
+
     private static bool StillInstalled(FrameKey previous)
     {
-        // SetSystemCursor changes a shared handle in place. Handle equality
-        // alone cannot detect a game replacing the arrow without a broadcast.
         var source = _sources[previous.Role];
         if (previous.Scale == 1 && IsAnimated(source)) return true;
-        IntPtr expected;
-        if (previous.Scale == 1 && previous.Dpi == _sourceDpi) expected = source.Handle;
-        else if (_frames.TryGetValue(previous, out var frame)) expected = frame.Value.Handle;
+        CursorSignature? expected;
+        if (previous.Scale == 1 && previous.Dpi == _sourceDpi) expected = ReadCursor(source.Handle);
+        else if (_frames.TryGetValue(previous, out var frame))
+            expected = frame.Value.Signature ??= ReadCursor(frame.Value.Handle);
         else return true; // uncached oversized frame, or evicted since installation
 
-        if (!GetIconInfo(LoadCursor(0, (int)previous.Role), out var live)) return false;
-        try
-        {
-            if (!GetIconInfo(expected, out var saved)) return false;
-            try
-            {
-                return live.xHotspot == saved.xHotspot && live.yHotspot == saved.yHotspot &&
-                    SamePlane(live.hbmMask, saved.hbmMask) && SamePlane(live.hbmColor, saved.hbmColor);
-            }
-            finally { DeleteObject(saved.hbmColor); DeleteObject(saved.hbmMask); }
-        }
-        finally { DeleteObject(live.hbmColor); DeleteObject(live.hbmMask); }
+        return expected.HasValue && ReadCursor(LoadCursor(0, (int)previous.Role)) == expected;
     }
 
-    private static bool SamePlane(IntPtr live, IntPtr saved)
+    private static CursorSignature? ReadCursor(IntPtr handle)
     {
-        if (live == 0 || saved == 0) return live == saved;
-        if (GetObject(live, Marshal.SizeOf<BITMAP>(), out var a) == 0 ||
-            GetObject(saved, Marshal.SizeOf<BITMAP>(), out var b) == 0 ||
-            a.Width != b.Width || a.Height != b.Height || a.WidthBytes != b.WidthBytes) return false;
-        // Bound readback for very large frames. Their size and hotspot have
-        // already been compared, and the full native image is checked at rest.
-        int bytes = (int)Math.Min((long)a.Height * a.WidthBytes, 256 * 256 * 4);
-        var left = ArrayPool<byte>.Shared.Rent(bytes);
-        var right = ArrayPool<byte>.Shared.Rent(bytes);
+        if (!GetIconInfo(handle, out var info)) return null;
         try
         {
-            return GetBitmapBits(live, bytes, left) == bytes && GetBitmapBits(saved, bytes, right) == bytes &&
-                left.AsSpan(0, bytes).SequenceEqual(right.AsSpan(0, bytes));
+            if (ReadPlane(info.hbmMask) is not { } mask || ReadPlane(info.hbmColor) is not { } color)
+                return null;
+            return new(info.xHotspot, info.yHotspot, mask, color);
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(left);
-            ArrayPool<byte>.Shared.Return(right);
-        }
+        finally { DeleteObject(info.hbmColor); DeleteObject(info.hbmMask); }
+    }
+
+    private static Plane? ReadPlane(IntPtr bitmap)
+    {
+        if (bitmap == 0) return default(Plane); // monochrome cursors have no color plane
+        if (GetObject(bitmap, Marshal.SizeOf<BITMAP>(), out var data) == 0) return null;
+        int bytes = (int)Math.Min((long)data.Height * data.WidthBytes, PlaneBuffer.Length);
+        if (bytes <= 0 || GetBitmapBits(bitmap, bytes, PlaneBuffer) != bytes) return null;
+        return new(data.Width, data.Height, data.WidthBytes, XxHash128.HashToUInt128(PlaneBuffer.AsSpan(0, bytes)));
     }
 
     public static void ApplyScale(double scale)
@@ -187,19 +184,21 @@ public static partial class CursorHelper
         {
             if (_disposed || _sourcesDirty || _sources.Count == 0) return;
             var arrow = SelectFrame(Arrow, scale, pointerDpi);
+            var previous = _installed.GetValueOrDefault(Arrow);
+            var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
+            uint role = scale > 1 && GetCursorInfo(ref info) ? _sharedRoles.GetValueOrDefault(info.Handle) : 0;
+            // Several shrink steps map to the same 1x arrow. Skip duplicate
+            // work, but always check the final restore and any other active role.
+            if (scale > 1 && role is 0 or Arrow && previous == arrow && _requestedDpi == pointerDpi) return;
+
             // Direct registry changes need not raise UserPreferenceChanged.
             // Check before leaving or returning to the native frame, including
             // the early 1x arrow during shrink and idle monitor changes.
-            if (scale <= 1 || !_installed.TryGetValue(Arrow, out var previous)
-                || previous.Dpi != pointerDpi || previous.Scale == 1 || arrow.Scale == 1)
+            bool checkTheme = scale <= 1 || previous.Dpi != pointerDpi || previous.Scale == 1 || arrow.Scale == 1;
+            if (checkTheme && ReadThemeSignature(includeFiles: false) != _sourceSettings)
             {
-                if (ReadThemeSignature(includeFiles: false) != _sourceSettings)
-                {
-                    // RequestCaches marks the old handles dirty synchronously.
-                    // CacheChanged wakes the animator to retry with fresh sources.
-                    _ = RefreshFramesAsync(_requestedFactor, pointerDpi, refreshSources: true);
-                    return;
-                }
+                _ = RefreshFramesAsync(_requestedFactor, pointerDpi, refreshSources: true);
+                return;
             }
             if (_requestedDpi != pointerDpi)
                 _ = RefreshFramesAsync(_requestedFactor, pointerDpi);
@@ -213,8 +212,7 @@ public static partial class CursorHelper
             // Keep the ordinary arrow ready as the fallback when leaving controls.
             // Private application cursors have no system role to replace.
             Install(arrow);
-            var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
-            if (GetCursorInfo(ref info) && _sharedRoles.TryGetValue(info.Handle, out uint role) && role != Arrow)
+            if (role is not (0 or Arrow))
                 Install(SelectFrame(role, scale, pointerDpi));
         }
     }

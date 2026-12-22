@@ -22,6 +22,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" Version="10.0.14" />
     <EmbeddedResource Include="..\LICENSE" LogicalName="ShakeBigMouse.LICENSE" />
     <EmbeddedResource Include="Assets\PointerIcon.ico" LogicalName="ShakeToFindCursor.Assets.TrayIcon.ico" />
   </ItemGroup>

@@ -15,6 +15,7 @@ public sealed class UiText : INotifyPropertyChanged
     public static UiText Current { get; } = new();
     public CultureInfo Culture { get; private set; } = CultureInfo.GetCultureInfo(FallbackLanguage);
     public XmlLanguage Language => XmlLanguage.GetLanguage(Culture.IetfLanguageTag);
+    public string SettingsTitle => $"{this["AppName"]} v{typeof(UiText).Assembly.GetName().Version!.ToString(3)}";
     public string this[string key] => Resources.GetString(key, Culture) ?? throw new MissingManifestResourceException(key);
     public string Format(string key, params object[] args) => string.Format(Culture, this[key], args);
     public event PropertyChangedEventHandler? PropertyChanged;

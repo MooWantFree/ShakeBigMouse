@@ -102,23 +102,26 @@ internal static partial class Program
     private static void VerifyExternalCursor(uint dpi)
     {
         var native = ArrowPixels();
-        var size = CursorHelper.GetCursorSize(CursorHelper.LoadCursor(0, 32512));
-        foreach (bool duringShake in new[] { false, true })
+        var baseline = CursorDescription(CursorHelper.LoadCursor(0, 32512));
+        foreach (var (duringShake, matchEnlarged) in new[] { (false, false), (true, false), (true, true) })
         {
             if (duringShake) CursorHelper.ApplyScaleForDpi(2, dpi);
-            // Deliberately use the same canvas and hotspot as the stock arrow.
-            using var image = new Bitmap(size.Width, size.Height);
+            // The last pass reuses a warm 2x frame. Only the artwork changes.
+            var target = matchEnlarged ? CursorDescription(CursorHelper.LoadCursor(0, 32512)) : baseline;
+            if (matchEnlarged && target.Size != baseline.Size * 2) throw new Exception("Missing warm enlarged frame.");
+            using var image = new Bitmap(target.Size.Width, target.Size.Height);
             using (var g = Graphics.FromImage(image)) g.FillEllipse(Brushes.Red, 0, 0, 20, 20);
-            nint foreign = CursorHelper.CursorFromBitmap(image, 0, 0);
+            nint foreign = CursorHelper.CursorFromBitmap(image, target.HotX, target.HotY);
             if (!CursorHelper.SetSystemCursor(foreign, 32512)) throw new Exception("External install failed.");
             var replacement = ArrowPixels();
             CursorHelper.ApplyScaleForDpi(1.5, dpi);
+            if (ArrowPixels() != replacement) throw new Exception("Overwrote another program's cursor mid-animation.");
             CursorHelper.ApplyScaleForDpi(1, dpi);
             CursorHelper.RestoreOwnedCursors();
             if (ArrowPixels() != replacement) throw new Exception("Overwrote another program's cursor.");
             if (!SystemParametersInfoW(0x57, 0, 0, 0)) throw new Exception("Could not restore external cursor.");
             CursorHelper.ApplyScaleForDpi(2, dpi);
-            if (CursorHelper.GetCursorSize(CursorHelper.LoadCursor(0, 32512)) != size * 2)
+            if (CursorHelper.GetCursorSize(CursorHelper.LoadCursor(0, 32512)) != baseline.Size * 2)
                 throw new Exception("Failed to resume after the external cursor was released.");
             CursorHelper.ApplyScaleForDpi(1, dpi);
             if (ArrowPixels() != native) throw new Exception("Unexpected baseline after external cursor release.");

@@ -563,11 +563,14 @@ internal static partial class Program
                 AppSettings saved = new() { Language = "en", MinimumShakeDistance = 800 };
                 int writes = 0;
                 var window = new SettingsWindow(saved, draft => { saved = draft; writes++; ui.Apply(saved.Language); });
+                string version = typeof(SettingsWindow).Assembly.GetName().Version!.ToString(3);
+                if (window.Title != $"{neutral.GetString("AppName")} v{version}" || window.TitleText.Text != window.Title)
+                    throw new Exception($"Expected v{version} in settings title '{window.Title}' and caption '{window.TitleText.Text}'.");
                 window.SliderMinimumShakeDistance.Value = 1200;
                 window.InputShrinkSpeed.Text = "invalid";
                 window.LanguagePicker.SelectedValue = "zh-Hans";
                 if (saved.Language != "zh-Hans" || !Equals(window.BtnApply.Content, chinese.GetString("Apply")) ||
-                    window.Title != chinese.GetString("AppName") || writes != 1)
+                    window.Title != $"{chinese.GetString("AppName")} v{version}" || window.TitleText.Text != window.Title || writes != 1)
                     throw new Exception("Language did not switch and save on selection.");
                 if (saved.MinimumShakeDistance != 800 || saved.ShrinkSpeed != 2.5 ||
                     window.SliderMinimumShakeDistance.Value != 1200 || window.InputShrinkSpeed.Text != "invalid" ||
